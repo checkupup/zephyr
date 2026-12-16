@@ -705,7 +705,15 @@ static inline bool z_log_unordered_pending(void)
 	return IS_ENABLED(CONFIG_LOG_MULTIDOMAIN) && unordered_cnt;
 }
 
-bool z_impl_log_process(void)
+/**
+ * @brief Process one pending log message.
+ *
+ * @param bytes Optional; set to the size of the processed message in bytes.
+ *
+ * @retval true if more messages are pending.
+ * @retval false if no messages are pending.
+ */
+static bool log_process_internal(uint32_t *bytes)
 {
 	if (!IS_ENABLED(CONFIG_LOG_MODE_DEFERRED)) {
 		return false;
@@ -714,6 +722,10 @@ bool z_impl_log_process(void)
 	k_timeout_t backoff = K_NO_WAIT;
 	union log_msg_generic *msg;
 	struct k_thread *curr = log_curr_thread();
+
+	if (bytes != NULL) {
+		*bytes = 0;
+	}
 
 	if (atomic_get(&backend_attached) == 0) {
 		return false;
@@ -739,6 +751,11 @@ bool z_impl_log_process(void)
 	msg = z_log_msg_claim(&backoff);
 
 	if (msg) {
+		if (bytes != NULL && z_log_item_is_msg(msg)) {
+			*bytes = log_msg_get_total_wlen(msg->log.hdr.desc) *
+				 sizeof(uint32_t);
+		}
+
 		msg_process(msg);
 		z_log_msg_free(msg);
 		atomic_dec(&buffered_cnt);
@@ -779,6 +796,11 @@ bool z_impl_log_process(void)
 	}
 
 	return msg != NULL && z_log_msg_pending();
+}
+
+bool z_impl_log_process(void)
+{
+	return log_process_internal(NULL);
 }
 
 #ifdef CONFIG_USERSPACE
@@ -1163,6 +1185,21 @@ static void log_process_thread_timer_expiry_fn(struct k_timer *timer)
 	k_sem_give(&log_process_thread_sem);
 }
 
+#if defined(CONFIG_LOG_PROCESS_THREAD_RATE_LIMIT)
+/**
+ * @brief Check whether a per-burst log processing rate limit is reached.
+ *
+ * @param bytes Number of message bytes written to the backends in the current burst.
+ *
+ * @retval true if the byte threshold is reached.
+ * @retval false otherwise.
+ */
+static bool log_rate_limit_reached(uint32_t bytes)
+{
+	return bytes >= CONFIG_LOG_PROCESS_THREAD_RATE_LIMIT_BYTES;
+}
+#endif
+
 static void log_process_thread_func(void *dummy1, void *dummy2, void *dummy3)
 {
 	__ASSERT_NO_MSG(log_backend_count_get() > 0);
@@ -1183,6 +1220,9 @@ static void log_process_thread_func(void *dummy1, void *dummy2, void *dummy3)
 		timeout = K_FOREVER;
 	}
 	bool processing = false;
+#if defined(CONFIG_LOG_PROCESS_THREAD_RATE_LIMIT)
+	uint32_t burst_bytes = 0;
+#endif
 	thread_set(k_current_get());
 
 	/* Logging thread is periodically waken up until all backends that
@@ -1217,11 +1257,40 @@ static void log_process_thread_func(void *dummy1, void *dummy2, void *dummy3)
 			log_backend_notify_all(LOG_BACKEND_EVT_PROCESS_THREAD_START, NULL);
 		}
 
-		if (log_process() == false) {
+#if defined(CONFIG_LOG_PROCESS_THREAD_RATE_LIMIT)
+		uint32_t bytes;
+		bool more_pending = log_process_internal(&bytes);
+
+		if (more_pending && !panic_mode) {
+			burst_bytes += bytes;
+
+			if (log_rate_limit_reached(burst_bytes)) {
+				/* End the processing burst while the thread is idle so
+				 * backends do not hold resources across the pause.
+				 */
+				if (processing) {
+					processing = false;
+					log_backend_notify_all(
+						LOG_BACKEND_EVT_PROCESS_THREAD_DONE,
+						NULL);
+				}
+
+				k_msleep(CONFIG_LOG_PROCESS_THREAD_RATE_LIMIT_DELAY_MS);
+				burst_bytes = 0;
+			}
+		}
+#else
+		bool more_pending = log_process();
+#endif
+
+		if (!more_pending) {
 			if (processing) {
 				processing = false;
 				log_backend_notify_all(LOG_BACKEND_EVT_PROCESS_THREAD_DONE, NULL);
 			}
+#if defined(CONFIG_LOG_PROCESS_THREAD_RATE_LIMIT)
+			burst_bytes = 0;
+#endif
 			(void)k_sem_take(&log_process_thread_sem, timeout);
 		}
 	}

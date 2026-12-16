@@ -120,6 +120,36 @@ config LOG_PROCESS_THREAD_PRIORITY
 	  The priority of the log processing thread.
 	  When not set the priority is set to K_LOWEST_APPLICATION_THREAD_PRIO.
 
+config LOG_PROCESS_THREAD_RATE_LIMIT
+	bool "Rate limit backend log writes"
+	help
+	  When enabled, the log processing thread pauses for
+	  LOG_PROCESS_THREAD_RATE_LIMIT_DELAY_MS after it has written
+	  LOG_PROCESS_THREAD_RATE_LIMIT_BYTES message bytes to the backends in
+	  a single wake-up. The count is restarted after the pause.
+	  Panic mode is not rate limited.
+
+if LOG_PROCESS_THREAD_RATE_LIMIT
+
+config LOG_PROCESS_THREAD_RATE_LIMIT_BYTES
+	int "Message bytes written before pausing"
+	default 4096
+	range 1 100000000
+	help
+	  Maximum number of log message bytes the processing thread writes to
+	  the backends in one burst before pausing. The size of a message is
+	  the space it occupies in the log buffer.
+
+config LOG_PROCESS_THREAD_RATE_LIMIT_DELAY_MS
+	int "Pause after rate limit threshold is reached"
+	default 10
+	range 1 60000
+	help
+	  Time in milliseconds the processing thread sleeps after reaching a
+	  rate limit threshold before it continues processing log messages.
+
+endif # LOG_PROCESS_THREAD_RATE_LIMIT
+
 endif # LOG_PROCESS_THREAD
 
 config LOG_BUFFER_SIZE
